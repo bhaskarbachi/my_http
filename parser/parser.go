@@ -42,6 +42,10 @@ func ReadFrame(r io.Reader) (Frame, error) {
 		Flags:    headerBuf[4],
 		StreamID: binary.BigEndian.Uint32(headerBuf[5:9]) & 0x7FFFFFFF,
 	}
+	// note flags: can have multiple flags
+	// you can know it falg set via eithor of two operations.
+	// frame.Header.Flags&FlagAck == FlagEndStream
+	// frame.Header.Flags&FlagAck != 0
 
 	// read payload based on length field from header
 	payload := make([]byte, header.Length)
