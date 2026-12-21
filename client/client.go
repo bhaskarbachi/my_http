@@ -1,10 +1,14 @@
-package main
+package client
 
 import (
+	"bytes"
 	"crypto/tls"
 	"encoding/binary"
 	"fmt"
-	"log"
+	"io"
+	"net"
+	"net/http"
+	"time"
 
 	"github.com/bhaskarbachi/my_http/hpack"
 	"github.com/bhaskarbachi/my_http/parser"
@@ -33,36 +37,65 @@ const (
 	FlagEndHeaders uint8 = 0x04 // For HEADERS/PUSH_PROMISE/CONTINUATION
 )
 
-func main() {
+type responseBody struct {
+	*bytes.Reader
+	conn io.Closer
+}
+
+func (r *responseBody) Close() error {
+	fmt.Println("closing underlying connection.")
+	return r.conn.Close()
+}
+
+type Client struct {
+	TimeOut time.Duration
+}
+
+func NewClient() *Client {
+	return &Client{
+		TimeOut: 30 * time.Second,
+	}
+}
+
+func (c *Client) Do(req *http.Request) (*http.Response, error) {
 	//during tls specify http/2.0 (ALPN)
 	config := &tls.Config{
 		//h2: http/2.0
 		NextProtos: []string{"h2"},
 	}
 
-	//dail
-	conn, err := tls.Dial("tcp", Server, config)
-	if err != nil {
-		log.Fatalf("failed to connect to %s, %v", Server, err)
-	}
-	defer conn.Close()
+	hpackDec := hpack.NewHPACKDecoder(4096)
+	hpackEnc := hpack.NewHPACKEncoder(4096)
 
-	//check is it http/2.0 protocol
+	//change port to req url port if it is not present
+	port := "443"
+	if p := req.URL.Port(); p != "" {
+		port = p
+	}
+
+	conn, err := tls.Dial("tcp", net.JoinHostPort(req.URL.Hostname(), port), config)
+	if err != nil {
+		return nil, fmt.Errorf("failed to connect: %w", err)
+	}
+
+	// Do NOT defer conn.Close(). The response body wrapper will be responsible for it.
 	state := conn.ConnectionState()
 	if state.NegotiatedProtocol != "h2" {
-		log.Fatalf("server did not negotiate to HTTP/2.0: %v", err)
+		conn.Close() // Close connection if h2 is not negotiated
+		return nil, fmt.Errorf("server did not negotiate HTTP/2: %s", state.NegotiatedProtocol)
 	}
 
-	log.Printf("Connected to %s using %s\n", Server, state.NegotiatedProtocol)
+	fmt.Printf("Connected to %s using %s\n", req.URL.Host, state.NegotiatedProtocol)
 
-	//send preface to initiate http/2.0 session
-	_, err = conn.Write([]byte(Preface))
-	if err != nil {
-		log.Fatalf("failed to send preface: %v", err)
+	// Send Connection Preface
+	if _, err = conn.Write([]byte(Preface)); err != nil {
+		conn.Close()
+		return nil, fmt.Errorf("failed to send preface: %w", err)
 	}
-	log.Println("preface send successfully. http/2.0 protocl with encryption (https/2.0) started....")
+	fmt.Println("Preface sent.")
 
-	// send out initial settings (empty)
+	// Initial Handshake Loop (using the Client's hpackDec)
+	// Send our initial empty settings
 	mySettings := []byte{0, 0, 0, FrameSettings, 0, 0, 0, 0, 0}
 	conn.Write(mySettings)
 
@@ -70,10 +103,10 @@ func main() {
 	mySettingsAcked := false
 
 	for !serverSettingsAcked || !mySettingsAcked {
-		//read server settings
-		frame, err := parser.ReadFrame(conn)
+		frame, err := parser.ReadFrame(conn) // ReadFrame needs the raw conn
 		if err != nil {
-			log.Fatalf("Handshake read error: %v", err)
+			conn.Close()
+			return nil, fmt.Errorf("handshake read error: %w", err)
 		}
 
 		fmt.Printf("<<< [Handshake] Frame Type=%d, Flags=%d, Stream=%d\n",
@@ -81,8 +114,6 @@ func main() {
 
 		switch frame.Header.FType {
 		case FrameSettings:
-			//for FlagAck: thisoperation returns FlagAck , so it can't be zero
-			// can use: frame.Header.Flags&FlagAck == FlagEndStream
 			if frame.Header.Flags&FlagAck != 0 {
 				mySettingsAcked = true
 				fmt.Println("<<< Server ACK'd our settings")
@@ -95,50 +126,57 @@ func main() {
 		case FrameWindowUpdate:
 			fmt.Println("<<< Server provided flow control window")
 		case FrameGoAway:
-			log.Fatalf("Server sent GOAWAY during handshake")
+			conn.Close()
+			return nil, fmt.Errorf("server sent GOAWAY during handshake")
 		}
 	}
 
-	//sending get request
-	authority := "kmcd.dev"
-	requestPayload := []byte{
-		hpack.HpackMethodGet,
-		hpack.HpackPathRoot,
-		hpack.HpackSchemeHttps,
-		hpack.HpackAuthority,
-		byte(len(authority)), //len prefix
+	// Now the actual request sending logic from previous Do method
+	authority := req.URL.Host
+	if authority == "" {
+		authority = req.Host // Fallback if URL.Host is empty
 	}
-	//append real authortity
-	requestPayload = append(requestPayload, []byte(authority)...)
+	scheme := "https"
+	if req.URL.Scheme != "" {
+		scheme = req.URL.Scheme
+	}
+	headers := []hpack.HeaderField{
+		{Name: ":method", Value: req.Method},
+		{Name: ":scheme", Value: scheme},
+		{Name: ":authority", Value: authority},
+		{Name: ":path", Value: req.URL.Path},
+	}
+	for name, values := range req.Header {
+		for _, value := range values {
+			headers = append(headers, hpack.HeaderField{Name: name, Value: value})
+		}
+	}
 
-	//header for above request payload
+	requestPayload := hpackEnc.Encode(headers)
+
 	header := make([]byte, 9)
 	payloadLen := len(requestPayload)
-	//payload lenght (storing in 3 bytes)
 	header[0] = byte(payloadLen >> 16)
 	header[1] = byte(payloadLen >> 8)
 	header[2] = byte(payloadLen)
-	//type
 	header[3] = FrameHeaders
-	//flag (two flags)
 	header[4] = FlagEndStream | FlagEndHeaders
-	//stream id
 	binary.BigEndian.PutUint32(header[5:9], 1)
 
-	//sending request
 	if _, err := conn.Write(append(header, requestPayload...)); err != nil {
-		log.Fatalf("failed to send request: %v", err)
+		conn.Close()
+		return nil, fmt.Errorf("failed to send request: %w", err)
 	}
-
 	fmt.Println(">>> Sent HEADERS (Stream 1)")
 
-	//process
-	hpackDec := hpack.NewHPACKDecoder()
+	// Read response (using the conn local to Do)
+	var respHeaders []hpack.HeaderField
+	var respBody []byte
 	for {
-		frame, err := parser.ReadFrame(conn)
+		frame, err := parser.ReadFrame(conn) // ReadFrame needs the raw conn
 		if err != nil {
-			log.Printf("connection closed: %v", err)
-			break
+			conn.Close()
+			return nil, fmt.Errorf("connection closed: %w", err)
 		}
 
 		fmt.Printf("<<< Frame Type=%d, Flags=%d, Stream=%d\n",
@@ -146,28 +184,49 @@ func main() {
 
 		switch frame.Header.FType {
 		case FrameData:
-			fmt.Printf("      [DATA] %s\n", string(frame.Payload))
+			respBody = append(respBody, frame.Payload...)
+			fmt.Printf("      [DATA] Length=%d\n", len(frame.Payload))
 		case FrameHeaders:
 			fmt.Println("      [HEADERS] Decoding...")
-			if err := hpackDec.Decode(frame.Payload); err != nil {
-				log.Printf("HPACK Error: %v", err)
+			headers, err := hpackDec.Decode(frame.Payload)
+			if err != nil {
+				conn.Close()
+				return nil, fmt.Errorf("hpack error: %w", err)
 			}
+			respHeaders = append(respHeaders, headers...)
 		case FrameGoAway:
 			lastStream := binary.BigEndian.Uint32(frame.Payload[0:4]) & 0x7FFFFFFF
 			errCode := binary.BigEndian.Uint32(frame.Payload[4:8])
-			fmt.Printf("!!! GOAWAY: Last Stream %d, Error Code %d\n", lastStream, errCode)
-			return
+			conn.Close()
+			return nil, fmt.Errorf("GOAWAY: Last Stream %d, Error Code %d", lastStream, errCode)
 		case FrameWindowUpdate:
 			fmt.Println("      [WINDOW_UPDATE]")
 		}
 
-		// exit condition
 		isEndFrame := frame.Header.FType == FrameData || frame.Header.FType == FrameHeaders
 		if isEndFrame && (frame.Header.Flags&FlagEndStream != 0) {
-			fmt.Println("Stream finished. Exiting.")
+			fmt.Println("Stream finished.")
 			break
 		}
-
 	}
 
+	// Build http.Response
+	httpResp := &http.Response{
+		StatusCode: 200,
+		Proto:      "HTTP/2.0",
+		ProtoMajor: 2,
+		ProtoMinor: 0,
+		Header:     make(http.Header),
+		Body:       &responseBody{bytes.NewReader(respBody), conn},
+	}
+
+	for _, h := range respHeaders {
+		httpResp.Header.Add(h.Name, h.Value)
+		if h.Name == ":status" {
+			fmt.Sscanf(h.Value, "%d", &httpResp.StatusCode)
+		}
+	}
+	httpResp.Status = fmt.Sprintf("%d %s", httpResp.StatusCode, http.StatusText(httpResp.StatusCode))
+
+	return httpResp, nil
 }

@@ -1,25 +1,5 @@
 package hpack
 
-import (
-	"encoding/binary"
-	"errors"
-	"fmt"
-)
-
-var ErrEmptyPayload = errors.New("empty payload")
-var ErrDecodeInteger = errors.New("failed to decode integer")
-var ErrInvalidHeaderIndex = errors.New("invalid header index")
-var ErrNotImplemented = errors.New("not implemented yet")
-
-const (
-	// HPACK static table Indices
-	// 0x40 is the mask for Literal Header Field with Incremental Indexing
-	HpackAuthority   uint8 = 0x40 | 1 // Index 1: :authority
-	HpackMethodGet   uint8 = 0x82     // Index 2: :method: GET
-	HpackPathRoot    uint8 = 0x84     // Index 4: :path: /
-	HpackSchemeHttps uint8 = 0x87     // Index 7: :scheme: https
-)
-
 // HeaderField represents a header field with a name and value.
 type HeaderField struct {
 	Name, Value string
@@ -91,85 +71,15 @@ var StaticTable = []HeaderField{
 }
 
 var (
-	staticTableMap = make(map[HeaderField]int)
+	staticTableMap     = make(map[HeaderField]int)
+	staticTableNameMap = make(map[string]int)
 )
 
 func init() {
 	for i, hf := range StaticTable {
 		staticTableMap[hf] = i + 1
-	}
-}
-
-type HPACKDecoder struct{}
-
-func NewHPACKDecoder() *HPACKDecoder {
-	return &HPACKDecoder{}
-}
-
-func (h *HPACKDecoder) Header(i int) (HeaderField, bool) {
-	if i <= 0 {
-		return HeaderField{}, false
-	}
-	staticIndex := i - 1 //adjusted for zero based index
-	if staticIndex < len(StaticTable) {
-		return StaticTable[staticIndex], true
-	}
-	return HeaderField{}, false
-}
-
-func (h *HPACKDecoder) Decode(payload []byte) error {
-	if len(payload) == 0 {
-		return ErrEmptyPayload
-	}
-
-	for len(payload) > 0 {
-		b := payload[0]
-
-		// check flag
-		// top bit is 1 → indexed field
-		if b&128 == 128 {
-			index, n := decodeInt(payload, 7)
-			if n < 0 {
-				return ErrDecodeInteger
-			}
-
-			payload = payload[n:]
-
-			header, ok := h.Header(index)
-			if !ok {
-				return ErrInvalidHeaderIndex
-			}
-			fmt.Printf("  [Header] %s: %s\n", header.Name, header.Value)
-		} else {
-			return ErrNotImplemented
+		if _, ok := staticTableNameMap[hf.Name]; !ok {
+			staticTableNameMap[hf.Name] = i + 1
 		}
 	}
-
-	return nil
-}
-
-// decodeInt decode var-length integer from byte slice.
-// returns a decode integer the number of bytes it consumed.
-// -1 for not consumed anything
-func decodeInt(payload []byte, n int) (int, int) {
-	if len(payload) == 0 {
-		return 0, -1
-	}
-
-	// remove top bit(which is flag)
-	mask := (1 << n) - 1 // mask is max value n bits can hold
-	i := int(payload[0]) & mask
-	// i should be less than mask otherwise it means need to read additional bytes
-	if i < mask {
-		return i, 1
-	}
-
-	// runs when the value is >= mask (127 for n=7, 31 for n=5)
-	val, bytesRead := binary.Uvarint(payload[1:])
-	if bytesRead <= 0 {
-		//incorrect payload
-		return 0, -1
-	}
-
-	return i + int(val), 1 + bytesRead
 }
